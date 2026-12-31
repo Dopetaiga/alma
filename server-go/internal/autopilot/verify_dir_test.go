@@ -11,12 +11,15 @@ import (
 func TestManagerVerifiesWorktreeProject(t *testing.T) {
 	for _, tc := range []struct {
 		name, project, cwd string
-		missing            bool
+		change             string
 	}{
-		{"nested project", "client apps/qipage", "", false},
-		{"explicit verify cwd", "client apps/qipage", "suite", false},
-		{"repository root", "", "", false},
-		{"missing project", "client apps/qipage", "", true},
+		{"nested project", "client apps/qipage", "", ""},
+		{"explicit verify cwd", "client apps/qipage", "suite", ""},
+		{"repository root", "", "", ""},
+		{"missing project", "client apps/qipage", "", "missing"},
+		{"missing verify cwd", "client apps/qipage", "suite", "missing"},
+		{"verify cwd links to original", "client apps/qipage", "suite", "original"},
+		{"verify cwd links inside project", "client apps/qipage", "suite", "local"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -53,34 +56,76 @@ func TestManagerVerifiesWorktreeProject(t *testing.T) {
 				t.Fatalf("provision track: %+v, %v", detail, err)
 			}
 			wt := detail.Run.Tracks[0].WorktreePath
-			if tc.missing {
-				if err := os.Rename(filepath.Join(wt, tc.project), filepath.Join(wt, "moved")); err != nil {
+			workDir := filepath.Join(wt, tc.project, tc.cwd)
+			wantDir := filepath.Join(tc.project, tc.cwd)
+			if tc.change != "" {
+				if err := os.Rename(workDir, filepath.Join(wt, "moved")); err != nil {
 					t.Fatal(err)
 				}
+			}
+			switch tc.change {
+			case "missing":
 				// A successful command here would silently accept the wrong project.
 				writeManifest(wt, `{"name":"wrong-root"}`)
-			} else {
-				writeManifest(filepath.Join(wt, tc.project, tc.cwd), `{"name":"track"}`)
+			case "original", "local":
+				target := filepath.Join(project, tc.cwd)
+				if tc.change == "local" {
+					wantDir = filepath.Join(tc.project, "tests")
+					target = filepath.Join(wt, wantDir)
+					writeManifest(target, `{"name":"track"}`)
+				}
+				if err := os.Symlink(target, workDir); err != nil {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+			default:
+				writeManifest(workDir, `{"name":"track"}`)
 			}
 
 			att, err := mgr.CheckNow(ctx, "c", "t1", "", "")
 			if err != nil || att == nil || att.ArchiveRef == "" {
 				t.Fatalf("checkpoint: %+v, %v", att, err)
 			}
-			if tc.missing {
-				if att.Status != "crash" || !strings.Contains(att.Reason, "qipage") {
-					t.Fatalf("expected missing project to prevent launch: %+v", att)
+			if tc.change == "missing" || tc.change == "original" {
+				if att.Status != "crash" || !strings.Contains(att.Reason, filepath.Base(workDir)) {
+					t.Fatalf("expected invalid verify directory to prevent launch: %+v", att)
 				}
 				return
 			}
 			want := `{"name":"track"}`
-			if tc.project != "" {
-				want = filepath.ToSlash(filepath.Join(tc.project, tc.cwd)) + "/\n" + want
+			if wantDir != "" {
+				want = filepath.ToSlash(wantDir) + "/\n" + want
 			}
 			if att.Status != "kept" || att.LogTail != want {
 				t.Fatalf("want kept with %q, got %+v", want, att)
 			}
 		})
+	}
+}
+
+func TestCheckNowWithoutWorktree(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	project := filepath.Join(repo, "app")
+	suite := filepath.Join(project, "suite")
+	if err := os.MkdirAll(suite, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(suite, "score.txt"), []byte("42\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	base, err := HeadCommit(ctx, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(t.TempDir(), nil, nil)
+	mgr.runs["c"] = &RunState{
+		BoardID: "b", CardID: "c", RepoRoot: project, BaselineCommit: base,
+		Verify: VerifySpec{Command: "git grep -h . -- score.txt", Cwd: "suite"},
+		Tracks: []*TrackState{{ID: "t1"}},
+	}
+	att, err := mgr.CheckNow(ctx, "c", "t1", "", "")
+	if err != nil || att == nil || att.Status != "kept" || att.LogTail != "42" {
+		t.Fatalf("expected original project score 42: %+v, %v", att, err)
 	}
 }
 
@@ -117,8 +162,10 @@ func TestResolveTrackProjectDir(t *testing.T) {
 		if err := os.Symlink(project, selected); err != nil {
 			t.Skipf("symlinks unavailable: %v", err)
 		}
-		if got, err := resolveTrackProjectDir(ctx, project, wt); err == nil {
-			t.Errorf("followed a replacement link to the original: %q", got)
+		for _, dir := range []string{wt, selected} {
+			if got, err := resolveTrackProjectDir(ctx, project, dir); err == nil {
+				t.Errorf("followed a replacement link to the original: %q", got)
+			}
 		}
 	})
 }
