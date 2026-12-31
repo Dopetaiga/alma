@@ -404,21 +404,25 @@ export function storedPushPlatform(platform: string, token: string): 'ios' | 'an
 // After dropping missing IDs, a steer and the reply that continued the
 // chat can still both be on the path, in different slots under one parent.
 // A single root-to-leaf walk would discard one of them. As in Go's
-// threadshttp/pathmigrate.go, keep only paths with all ancestors present
-// in order and at most one version per slot.
-function canKeepActivePath(topLevel: Pick<ChatMessage, 'id' | 'parentId' | 'slotId'>[], path: string[]): boolean {
+// threadshttp/pathmigrate.go, another delete can land before this read.
+// Validate only through the last surviving ID, with ancestors in order.
+function selectSurvivingPath(rows: Pick<ChatMessage, 'id' | 'parentId' | 'slotId' | 'parentToolCallId'>[], path: string[]): string[] | undefined {
     const positions = new Map(path.map((id, i) => [id, i]));
     const slots = new Set<string>();
-    for (const row of topLevel) {
+    let end = 0;
+    for (const row of rows) {
         const i = positions.get(row.id);
         if (i === undefined) continue;
+        if (row.parentToolCallId) return undefined;
         if (row.parentId != null) {
             const parent = positions.get(row.parentId);
-            if (parent === undefined || parent >= i) return false;
+            if (parent === undefined || parent >= i) return undefined;
         }
         slots.add(row.slotId || row.id);
+        end = Math.max(end, i + 1);
     }
-    return slots.size === path.length; // no missing IDs or repeated slots
+    if (slots.size !== end) return undefined; // a gap before the last row or a repeated slot
+    return path.slice(0, end);
 }
 
 export class DatabaseService {
@@ -4436,12 +4440,17 @@ export class DatabaseService {
 
                 const changed = rebuilt.length !== activePath.length || rebuilt.some((mid, i) => mid !== activePath[i]);
                 const isStrictExtension = rebuilt.length > activePath.length && activePath.every((mid, i) => rebuilt[i] === mid);
-                // Explicit false is a second pass after pruning dangling IDs.
-                // A missing flag is the original migration of legacy data.
-                const keepHealedPath = changed && !isStrictExtension && metadata._activePathRebuilt === false && canKeepActivePath(topLevel, activePath);
-                if (changed && !keepHealedPath && (isOneTimeActivePathMigration || isStrictExtension)) {
-                    console.warn(`[getThreadWithMessages] Rebuilt corrupted activePath for thread ${id}: ${activePath.length} → ${rebuilt.length} messages`);
-                    activePath = rebuilt;
+                if (changed && (isOneTimeActivePathMigration || isStrictExtension)) {
+                    // Explicit false marks a second pass after pruning dangling IDs.
+                    // A first migration has no prior selection to protect.
+                    const afterCleanup = metadata._activePathRebuilt === false && Array.isArray(metadata.activePath);
+                    const kept = afterCleanup ? selectSurvivingPath(allThreadRows, activePath) : undefined;
+                    if (kept && !kept.every((mid, i) => rebuilt[i] === mid)) {
+                        activePath = kept;
+                    } else {
+                        console.warn(`[getThreadWithMessages] Rebuilt corrupted activePath for thread ${id}: ${activePath.length} → ${rebuilt.length} messages`);
+                        activePath = rebuilt;
+                    }
                 }
             }
 

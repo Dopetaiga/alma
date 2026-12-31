@@ -78,6 +78,49 @@ describe('activePath after deleting the tail', () => {
         }
     });
 
+    it('respects a retry switch made between cleanup and migration', () => {
+        const { kept, add, root, short, long } = seed(3, 'both');
+        const [retry] = db.addMessage(threadId, uiMsg('retry', 'assistant'), { parentId: root, slotId: long[0] });
+        const tail = add('tail', kept.at(-1));
+        db.updateThread(threadId, { metadata: { activePath: [...kept, tail], _activePathRebuilt: true } });
+        expect(db.deleteMessage(tail)).toBe(true);
+        expect(db.getThreadWithMessages(threadId)?.messages.map(m => m.id)).toEqual(kept);
+        db.selectVersion(threadId, long[0], retry.id);
+        expect(db.getThreadWithMessages(threadId)?.messages.map(m => m.id)).toEqual([root, ...short, retry.id]);
+        db.selectVersion(threadId, retry.id, long[0]);
+        expect(db.getThreadWithMessages(threadId)?.messages.map(m => m.id)).toEqual(kept);
+    });
+
+    const deleteLastOfTwo = (count: number) => {
+        const { kept, add } = seed(count, 'both');
+        const tail0 = add('tail0', kept.at(-1));
+        const tail1 = add('tail1', tail0);
+        db.updateThread(threadId, { metadata: { activePath: [...kept, tail0, tail1], _activePathRebuilt: true } });
+        expect(db.deleteMessage(tail1)).toBe(true);
+        return { kept, tail0 };
+    };
+
+    it('keeps the remaining history when another deletion follows the first read', () => {
+        const { kept, tail0 } = deleteLastOfTwo(147);
+        expect(db.getThreadWithMessages(threadId)?.messages.map(m => m.id)).toEqual([...kept, tail0]);
+        expect(db.deleteMessage(tail0)).toBe(true);
+        for (let i = 0; i < 3; i++) {
+            expect(db.getThreadWithMessages(threadId)?.messages.map(m => m.id)).toEqual(kept);
+            expect(storedPath()).toEqual(kept);
+        }
+    });
+
+    it('accepts a surviving page anchor after another deletion during cleanup', () => {
+        const { kept, tail0 } = deleteLastOfTwo(414);
+        const last = db.getThreadWithMessages(threadId, { tail: 300 })!;
+        expect([last.messagesOffset, last.messagesTotal]).toEqual([118, 418]);
+        expect(db.deleteMessage(tail0)).toBe(true);
+        const first = db.getThreadWithMessages(threadId, { before: last.messages[0].id, limit: 300 });
+        expect(first?.messagesTotal).toBe(417);
+        expect(first?.messages.map(m => m.id)).toEqual(kept.slice(0, 118));
+        expect(storedPath()).toEqual(kept);
+    });
+
     it('keeps the anchor returned by the first tail page', () => {
         const { kept, add } = seed(414, 'both');
         const tail = add('tail', kept.at(-1));
