@@ -401,6 +401,26 @@ export function storedPushPlatform(platform: string, token: string): 'ios' | 'an
     return 'ios';
 }
 
+// After dropping missing IDs, a steer and the reply that continued the
+// chat can still both be on the path, in different slots under one parent.
+// A single root-to-leaf walk would discard one of them. As in Go's
+// threadshttp/pathmigrate.go, keep only paths with all ancestors present
+// in order and at most one version per slot.
+function canKeepActivePath(topLevel: Pick<ChatMessage, 'id' | 'parentId' | 'slotId'>[], path: string[]): boolean {
+    const positions = new Map(path.map((id, i) => [id, i]));
+    const slots = new Set<string>();
+    for (const row of topLevel) {
+        const i = positions.get(row.id);
+        if (i === undefined) continue;
+        if (row.parentId != null) {
+            const parent = positions.get(row.parentId);
+            if (parent === undefined || parent >= i) return false;
+        }
+        slots.add(row.slotId || row.id);
+    }
+    return slots.size === path.length; // no missing IDs or repeated slots
+}
+
 export class DatabaseService {
     private sqlite: Database.Database | null = null;
     private db: ReturnType<typeof drizzle> | null = null;
@@ -4416,7 +4436,10 @@ export class DatabaseService {
 
                 const changed = rebuilt.length !== activePath.length || rebuilt.some((mid, i) => mid !== activePath[i]);
                 const isStrictExtension = rebuilt.length > activePath.length && activePath.every((mid, i) => rebuilt[i] === mid);
-                if (changed && (isOneTimeActivePathMigration || isStrictExtension)) {
+                // Explicit false is a second pass after pruning dangling IDs.
+                // A missing flag is the original migration of legacy data.
+                const keepHealedPath = changed && !isStrictExtension && metadata._activePathRebuilt === false && canKeepActivePath(topLevel, activePath);
+                if (changed && !keepHealedPath && (isOneTimeActivePathMigration || isStrictExtension)) {
                     console.warn(`[getThreadWithMessages] Rebuilt corrupted activePath for thread ${id}: ${activePath.length} → ${rebuilt.length} messages`);
                     activePath = rebuilt;
                 }

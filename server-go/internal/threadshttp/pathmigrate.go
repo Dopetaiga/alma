@@ -23,9 +23,10 @@ func PathMigrateEnabled() bool {
 
 // treePathMigration is the one-time migration getThreadWithMessages writes
 // for a thread with message rows whose metadata has an activePath array
-// but no _activePathRebuilt: the tree walk's path when the tree is reliable
-// and the walk differs, else the stored one. ok=false leaves the thread to
-// readThread (it defers to Node): no such migration, a thread being
+// but no truthy _activePathRebuilt. A first migration trusts the tree walk;
+// after a dangling ID was dropped, an intact path may only be extended.
+// ok=false leaves the thread to readThread (it defers to Node):
+// no such migration, a thread being
 // generated (unless live: a Go turn owns it), or anything this port does
 // not reproduce (a metadata without an activePath array takes Node's
 // timestamp fallback first; a createdAt that is not toISOString() output).
@@ -71,13 +72,43 @@ func treePathMigration(tx dbtx, id string, live bool) (meta *jsonx.Object, path 
 		return nil, nil, false, nil
 	}
 	if reliable && !sameIDs(rebuilt, stored) {
-		final = rebuilt
+		extends := len(rebuilt) > len(stored) && sameIDs(rebuilt[:len(stored)], stored)
+		if meta.Val("_activePathRebuilt") != false || extends || !canKeepActivePath(all, stored) {
+			final = rebuilt
+		}
 	}
 	path = make([]any, len(final))
 	for i, s := range final {
 		path[i] = s
 	}
 	return meta, path, true, nil
+}
+
+// An explicit false marks a second pass after dropping missing rows. A
+// steer and the reply that continued the chat can share a parent but have
+// different slots. A single root-to-leaf walk would discard one of them.
+// Keep the existing order only if each message still has its ancestors on
+// the path and no two versions of one slot would be kept.
+func canKeepActivePath(all []lightRow, path []string) bool {
+	positions := make(map[string]int, len(path))
+	for i, id := range path {
+		positions[id] = i
+	}
+	slots := make(map[string]bool, len(path))
+	for _, m := range all {
+		i, active := positions[m.id]
+		if !active {
+			continue
+		}
+		if m.parentTool != "" {
+			return false
+		}
+		if p, ok := positions[m.parent]; m.hasParent && (!ok || p >= i) {
+			return false
+		}
+		slots[m.slotKey()] = true
+	}
+	return len(slots) == len(path) // no missing IDs or repeated slots
 }
 
 func sameIDs(a, b []string) bool {
