@@ -839,7 +839,13 @@ func (m *Manager) runVerifyCycle(ctx context.Context, cardID, trackID string) *A
 	if runDir != "" {
 		logPath = filepath.Join(runDir, "logs", attID+".log")
 	}
-	vout, verr := RunVerify(ctx, wtDir, verify, envCopy, logPath)
+	// Use the same project as detection and baseline. RunVerify applies verify.cwd
+	// relative to it, while all Git operations keep using the track directory.
+	var vout VerifyOutput
+	verifyDir, verr := resolveTrackProjectDir(ctx, repoRoot, wtDir)
+	if verr == nil {
+		vout, verr = RunVerify(ctx, verifyDir, verify, envCopy, logPath)
+	}
 	if verr != nil {
 		att := AttemptRecord{
 			ID:           attID,
@@ -926,6 +932,45 @@ func (m *Manager) runVerifyCycle(ctx context.Context, cardID, trackID string) *A
 	shouldReset := status != "kept" && (policy.ShouldKeepOrRevert(verify) || status == "undone")
 	m.finishAttempt(ctx, cardID, trackID, att, wtDir, repoRoot, shouldReset, &oid)
 	return &att
+}
+
+// RunState.RepoRoot is the selected board or card folder, which can be below
+// the Git root. A local track starts at the worktree root, but Herdr can
+// already have selected the corresponding project folder in its worktree.
+func resolveTrackProjectDir(ctx context.Context, projectDir, trackDir string) (string, error) {
+	if projectDir == trackDir {
+		return trackDir, nil
+	}
+	prefix, err := gitRun(ctx, projectDir, "rev-parse", "--show-prefix")
+	if err != nil {
+		return "", err
+	}
+	prefix = strings.TrimRight(prefix, "\r\n")
+	if prefix == "" {
+		return trackDir, nil
+	}
+	current, err := gitRun(ctx, trackDir, "rev-parse", "--show-prefix")
+	if err != nil {
+		return "", err
+	}
+	if current = strings.TrimRight(current, "\r\n"); current == prefix {
+		return trackDir, nil
+	}
+	if current != "" {
+		return "", fmt.Errorf("expected worktree project %q, found %q", prefix, current)
+	}
+	// Don't follow a replacement symlink back to the original checkout.
+	for _, part := range strings.Split(strings.TrimSuffix(prefix, "/"), "/") {
+		trackDir = filepath.Join(trackDir, part)
+		info, err := os.Lstat(trackDir)
+		if err != nil {
+			return "", err
+		}
+		if !info.IsDir() {
+			return "", fmt.Errorf("worktree project path %q is not a directory", trackDir)
+		}
+	}
+	return trackDir, nil
 }
 
 func (m *Manager) finishAttempt(
